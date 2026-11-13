@@ -29,8 +29,8 @@ CLI 输出（供 main.py 解析）：
   根据请求的 [start_str, end_str] 计算实际拉取窗口：
       fetch_start = start_str - LOOKBACK_BARS × interval_duration × trading_factor
       fetch_end   = end_str （None 时拉到当下）
-  LOOKBACK_BARS=200 让 MA99 在 start_str 处已稳定（99×2+ 缓冲），
-  对 MACD 同样足够（5×slow ≈ 130 根即趋同）。
+  LOOKBACK_BARS=400 让 MA200 在 start_str 处已有值（199 根预热 ×2 缓冲），
+  对 MA99 / MACD 更是绰绰有余（5×slow ≈ 130 根即趋同）。
 
   关于 trading_factor（交易日因子）：
   ──────────────────────────────────
@@ -53,8 +53,11 @@ CLI 输出（供 main.py 解析）：
       cn_stock:  ~8.4  （4h/日交易，最严重）
 
   对 daily / weekly 来说 trading_factor=1（不放大）：yfinance / akshare 只
-  返回交易日 bar，节假日不补，按物理时间推 200 天 = ~143 个交易日 ≈ 143 根
-  daily（>99，MA99 仍稳定），刚好契合需求。
+  返回交易日 bar，节假日不补，按物理时间推 400 天 ≈ 275 个交易日 ≈ 275 根
+  daily（>200，MA200 在 start_str 处已有值）。
+
+  stock 1h 受 yfinance ~730 天硬墙约束，预热段由 _clamp_to_intraday_wall 截到
+  墙内，见该函数说明。
 """
 import sys
 import os
@@ -237,7 +240,36 @@ def _compute_fetch_start(market, interval, request_start_str):
     floor = DATA_FLOOR_BY_MARKET.get(market, pd.Timestamp('1970-01-01'))
     if fetch_start < floor:
         fetch_start = floor
+    fetch_start = _clamp_to_intraday_wall(market, interval, fetch_start, request_start)
     return fetch_start.strftime('%d %b, %Y %H:%M:%S')
+
+
+def _clamp_to_intraday_wall(market, interval, fetch_start, request_start):
+    """stock 盘中粒度：把预热段截到 yfinance 历史窗口之内。
+
+    yfinance 1h 只供应距今 ~730 天内的数据，起点越墙直接抛 ValueError，
+    而备用源 akshare 不支持 1h，整图失败。LOOKBACK_BARS=400 时 A 股 1h 的
+    预热段长达 ~140 个日历日（美股 ~86 / 港股 ~102），请求起点离墙不足这段
+    距离时，会被预热段推出窗口——请求本身合法，却因预热而报错。
+
+    这里只截预热段：截断后 MA200 左端可能留空一段（MA99 / MACD 通常仍够）；
+    请求起点本身越墙则不处理，照旧由 adapter 报错提示用户。
+    """
+    if market == 'crypto':
+        return fetch_start
+    try:
+        # 懒加载：只有 stock 路径才 import yfinance，与 data.py 的策略一致
+        from data_yfinance import INTRADAY_LOOKBACK_LIMIT_DAYS
+    except ImportError:
+        return fetch_start
+    limit_days = INTRADAY_LOOKBACK_LIMIT_DAYS.get(interval)
+    if not limit_days:
+        return fetch_start
+    # 比 adapter 的校验线再往里收 1 天，避免两次 now() 之间的边界竞争
+    wall = pd.Timestamp.now() - _dt.timedelta(days=limit_days - 1)
+    if fetch_start < wall <= request_start:
+        return wall
+    return fetch_start
 
 
 def _make_title(market, sym_cfg, iv_cfg, start_date, end_date, source=None):
@@ -339,9 +371,10 @@ def render_chart(market, symbol, interval, start_str=None, end_str=None,
     # 防御性过滤：mplfinance 在 addplot 列全 NaN 时（np.nanmax 空数组）会
     # 抛 "zero-size array to reduction operation maximum which has no identity"。
     # 这会发生在数据不足以支撑长周期 MA / MACD 时，例如：
+    #   - 数据少于 200 根 → MA200 全列 NaN（新上市标的、crypto 周线早期常见）
     #   - 数据少于 99 根 → MA99 全列 NaN
     #   - 数据少于 ~35 根 → MACD/signal/hist 全列 NaN
-    # 生产环境下 LOOKBACK_BARS=200 通常足够，但用户配置的极短窗口、
+    # 生产环境下 LOOKBACK_BARS=400 通常足够，但用户配置的极短窗口、
     # 或新上市标的早期历史不足时仍可能触发。这里直接跳过空列。
     def _has_any_valid(col_name):
         return df[col_name].notna().any()
